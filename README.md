@@ -109,3 +109,4 @@ Keep the VM, the `food101` container and Jenkins running.
 (accuracy >= 0.65 and within 8 points of the reported one); Docker Hub `latest` + versioned tag;
 after the push either (accuracy up, new `model_version`/`trained_on_batch`, new image, log says "model deployed")
 or (everything unchanged, log says "model rejected").
+
