@@ -1,0 +1,14 @@
+.git
+.gitignore
+data
+kaggle
+jenkins
+scripts
+out
+stage
+venv
+.venv
+__pycache__
+*.md
+split.py
+config

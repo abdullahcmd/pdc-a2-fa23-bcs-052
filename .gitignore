@@ -1,0 +1,12 @@
+# big / generated artifacts never go to GitHub
+model.pt
+metrics.json
+out/
+stage/
+*.pt
+train.txt
+test.txt
+__pycache__/
+venv/
+.venv/
+.DS_Store
