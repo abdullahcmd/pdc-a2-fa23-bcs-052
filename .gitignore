@@ -3,6 +3,8 @@ model.pt
 metrics.json
 out/
 stage/
+stage_batch/
+stage_ckpt/
 *.pt
 train.txt
 test.txt
