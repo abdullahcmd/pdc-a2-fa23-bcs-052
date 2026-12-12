@@ -5,7 +5,8 @@
 set -eo pipefail
 
 sudo apt-get update
-sudo apt-get install -y docker.io git curl python3 python3-venv python3-pip fontconfig openjdk-17-jre
+sudo apt-get install -y docker.io git curl python3 python3-venv python3-pip fontconfig
+sudo apt-get install -y openjdk-21-jre || sudo apt-get install -y openjdk-17-jre   # Jenkins needs Java 17 or 21
 
 # Jenkins LTS from the official apt repo (if apt rejects the signature, use the key named on
 # https://www.jenkins.io/doc/book/installing/linux/ )

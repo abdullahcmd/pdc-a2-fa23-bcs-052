@@ -48,16 +48,33 @@ SMOKE = os.environ.get("SMOKE") == "1"          # tiny CPU run, for testing only
 BATCH_SLUG = "food101-batches"                  # must match the dataset slugs
 CKPT_SLUG = "food101-ckpt"                      # created by scripts/part1.sh
 
-EPOCHS_FIRST = 18                               # assignment: 15-20 epochs
+EPOCHS_FIRST = 20                               # assignment: 15-20 epochs
 EPOCHS_RETRAIN = 5                              # assignment: 5 more epochs
 REPLAY_N = 30000                                # random train.txt images on retrain
+BUDGET_MIN_FIRST = 80                           # first run must stay inside the 30-90 min window
 RUN_BENCH = True                                # time 1 epoch on 1 GPU and 2 GPUs
 
 IMG = 224
 PER_GPU_BS = 96
 LR_FIRST, LR_RETRAIN = 0.012, 0.002             # backbone LR (head gets x5)
 WD = 1e-4
-NUM_WORKERS = (os.cpu_count() or 4) if not SMOKE else 0
+CACHE = Path(os.environ.get("CACHE_DIR", "/tmp/food256"))   # local copy, short side 256
+SHORT = 256
+
+
+def usable_cpus():
+    """CPUs this container may really use (respects cgroup quota, unlike os.cpu_count)."""
+    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 4)
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
+        if quota != "max":
+            n = min(n, max(1, int(int(quota) / int(period))))
+    except Exception:
+        pass
+    return n
+
+
+NUM_WORKERS = min(usable_cpus(), 8) if not SMOKE else 0
 
 if SMOKE:
     EPOCHS_FIRST = EPOCHS_RETRAIN = 1
@@ -153,7 +170,7 @@ def read_batch(batch_dir, classes, test_set):
 # ------------------------------------------------------------- data / model
 class Food(Dataset):
     def __init__(self, items, root, train):
-        self.items, self.root = items, Path(root) / "images"
+        self.items, self.root = items, Path(root)          # root = folder with class/<id>.jpg
         self.tf = T.Compose(
             ([T.RandomResizedCrop(IMG, scale=(0.35, 1.0)), T.RandomHorizontalFlip()]
              if train else [T.Resize(256), T.CenterCrop(IMG)]) + [T.PILToTensor()]
@@ -166,6 +183,42 @@ class Food(Dataset):
         iid, y = self.items[i]
         with Image.open(self.root / f"{iid}.jpg") as im:
             return self.tf(im.convert("RGB")), y
+
+
+def _cache_one(job):
+    src, dst = job
+    if os.path.exists(dst):
+        return
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with Image.open(src) as im:
+        im = T.Resize(SHORT)(im.convert("RGB"))     # exactly the first step of the eval transform
+        im.save(dst + ".tmp", format="JPEG", quality=95)
+    os.replace(dst + ".tmp", dst)
+
+
+def make_img_dir(ids, food):
+    """Local resized cache if it can be built, otherwise the original images."""
+    try:
+        return build_cache(ids, food / "images")
+    except Exception as e:                        # never let the cache kill a long run
+        log(f"WARNING: cache failed ({e!r}); falling back to the original images (slower)")
+        return food / "images"
+
+
+def build_cache(ids, src_dir):
+    """One-time pass: copy the images we need to local disk with the short side resized to 256.
+    The big 512px originals are slow to decode on Kaggle's few CPU cores (~100 img/s); the
+    256px copies make every later epoch cheap, so the 2 GPUs stay busy."""
+    import multiprocessing as mp
+    jobs = [(str(Path(src_dir) / f"{i}.jpg"), str(CACHE / f"{i}.jpg")) for i in sorted(set(ids))]
+    t0, n = time.time(), len(jobs)
+    log(f"caching {n} images to {CACHE} with {max(1, usable_cpus())} processes")
+    with mp.Pool(max(1, usable_cpus())) as pool:
+        for k, _ in enumerate(pool.imap_unordered(_cache_one, jobs, chunksize=64), 1):
+            if k % 10000 == 0:
+                log(f"  cached {k}/{n}  ({k / (time.time() - t0):.0f} img/s)")
+    log(f"cache ready: {n} images in {time.time() - t0:.0f}s")
+    return CACHE
 
 
 def loader(items, root, train, bs):
@@ -200,8 +253,11 @@ def inner(model):
     return model.module if isinstance(model, nn.DataParallel) else model
 
 
-def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quick_eval=None, qe_every=0):
-    """Train `epochs` epochs; returns list of per-epoch wall seconds."""
+def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quick_eval=None, qe_every=0,
+                 budget_s=None, min_epochs=15):
+    """Train up to `epochs` epochs; returns list of per-epoch wall seconds.
+    With budget_s, the epoch count is re-chosen after epoch 1 (between min_epochs and epochs) so that
+    the whole loop fits in the time budget; the LR schedule follows the final count."""
     bs = PER_GPU_BS * max(ngpu, 1)
     dl = loader(items, root, True, bs)
     m = inner(model)
@@ -210,17 +266,20 @@ def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quic
     body = [p for p in m.parameters() if id(p) not in ids]
     opt = torch.optim.SGD([{"params": body, "lr": lr}, {"params": head, "lr": lr * 5}],
                           momentum=0.9, nesterov=True, weight_decay=WD)
-    total = epochs * len(dl)
+    state = {"epochs": epochs}
     warm = max(1, int(warm_frac * len(dl)))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warm if s < warm
-        else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm))))
+        else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, state["epochs"] * len(dl) - warm))))
     amp = dev.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     crit = nn.CrossEntropyLoss(label_smoothing=0.1)
     times = []
     log(f"[{tag}] {len(items)} images, {len(dl)} it/epoch, batch {bs}, {epochs} epochs, gpus={ngpu}")
-    for ep in range(1, epochs + 1):
+    ep = 0
+    while ep < state["epochs"]:
+        ep += 1
+        epochs = state["epochs"]
         model.train()
         t0, run_loss, correct, seen = time.time(), 0.0, 0, 0
         for it, (x, y) in enumerate(dl, 1):
@@ -239,9 +298,16 @@ def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quic
             if it % 100 == 0:
                 log(f"[{tag}] ep {ep}/{epochs} it {it}/{len(dl)} loss {run_loss/seen:.3f}")
         times.append(time.time() - t0)
-        log(f"[{tag}] epoch {ep}/{epochs} done in {times[-1]:.0f}s  "
+        log(f"[{tag}] epoch {ep}/{epochs} done in {times[-1]:.0f}s ({seen / times[-1]:.0f} img/s)  "
             f"train_loss {run_loss/seen:.3f}  train_acc {correct/seen:.3f}")
-        if quick_eval and qe_every and ep % qe_every == 0 and ep != epochs:
+        if ep == 1 and budget_s:
+            fit = int(budget_s // times[0])
+            new = max(min_epochs, min(epochs, fit))
+            if new != epochs:
+                log(f"[{tag}] epoch 1 took {times[0]:.0f}s -> using {new} epochs (instead of {epochs}) "
+                    f"to fit the {budget_s / 60:.0f}-minute budget")
+                state["epochs"] = new
+        if quick_eval and qe_every and ep % qe_every == 0 and ep != state["epochs"]:
             log(f"[{tag}] quick check on {len(quick_eval)} test images: "
                 f"{evaluate(model, dev, quick_eval, root, ngpu):.4f}")
     return times
@@ -307,6 +373,7 @@ def main():
     if SMOKE:
         train, test = rng.sample(train, 96), rng.sample(test, 64)
 
+    log(f"usable CPUs: {usable_cpus()}  (os.cpu_count={os.cpu_count()}), dataloader workers: {NUM_WORKERS}")
     ckpt_dir = find_ckpt()
     t_start = time.time()
     metrics = {"student_id": student_id, "classes": classes, "arch": "resnet50"}
@@ -317,15 +384,17 @@ def main():
         if ngpu != 2 and not SMOKE:
             raise SystemExit(f"first run must use 2 GPUs (T4 x2) but {ngpu} visible; "
                              "push the kernel with --accelerator NvidiaTeslaT4")
+        img_dir = make_img_dir([i for i, _ in train + test], food)
         model, dev = to_device(build_model(len(classes), pretrained=not SMOKE), ngpu)
         quick = rng.sample(test, min(2000, len(test)))
         t0 = time.time()
-        times = train_epochs(model, dev, train, food, EPOCHS_FIRST, LR_FIRST, ngpu, 0.5,
-                             "train", quick_eval=quick, qe_every=5)
-        acc = evaluate(model, dev, test, food, ngpu)
+        times = train_epochs(model, dev, train, img_dir, EPOCHS_FIRST, LR_FIRST, ngpu, 0.5,
+                             "train", quick_eval=quick, qe_every=5,
+                             budget_s=None if SMOKE else BUDGET_MIN_FIRST * 60)
+        acc = evaluate(model, dev, test, img_dir, ngpu)
         minutes = (time.time() - t0) / 60
         metrics.update(accuracy=round(acc, 4), model_version="build-0", trained_on_batch="none",
-                       gpus=ngpu, train_minutes=round(minutes, 1), epochs=EPOCHS_FIRST,
+                       gpus=ngpu, train_minutes=round(minutes, 1), epochs=len(times),
                        epoch_seconds=[round(t) for t in times])
     else:
         # --------------------------------------------------------- RETRAIN
@@ -339,12 +408,13 @@ def main():
         log(f"batch '{batch_name}': {len(rows)} usable rows ({skipped} skipped), "
             f"+ {len(replay)} random train.txt images")
         items = rows + replay
+        img_dir = make_img_dir([i for i, _ in items + test], food)
         model = build_model(len(classes), pretrained=False)
         model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location="cpu", weights_only=True))
         model, dev = to_device(model, ngpu)
         t0 = time.time()
-        times = train_epochs(model, dev, items, food, EPOCHS_RETRAIN, LR_RETRAIN, ngpu, 0.2, "retrain")
-        acc = evaluate(model, dev, test, food, ngpu)
+        times = train_epochs(model, dev, items, img_dir, EPOCHS_RETRAIN, LR_RETRAIN, ngpu, 0.2, "retrain")
+        acc = evaluate(model, dev, test, img_dir, ngpu)
         minutes = (time.time() - t0) / 60
         metrics.update(accuracy=round(acc, 4), model_version="retrain", trained_on_batch=batch_name,
                        # gpus / train_minutes always describe the FIRST full training run
@@ -362,7 +432,7 @@ def main():
     if ckpt_dir is None and RUN_BENCH:
         del model
         torch.cuda.empty_cache()
-        run_benchmark(train, food, len(classes), ngpu)
+        run_benchmark(train, img_dir, len(classes), ngpu)
     log("done")
 
 
