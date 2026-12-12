@@ -28,13 +28,16 @@ import importlib.util
 import json
 import math
 import os
+import queue
 import random
 import sys
+import threading
 import time
 from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
@@ -58,8 +61,7 @@ IMG = 224
 PER_GPU_BS = 96
 LR_FIRST, LR_RETRAIN = 0.012, 0.002             # backbone LR (head gets x5)
 WD = 1e-4
-CACHE = Path(os.environ.get("CACHE_DIR", "/tmp/food256"))   # local copy, short side 256
-SHORT = 256
+MIN_RES = 128                                   # lowest training resolution the time budget may use
 
 
 def usable_cpus():
@@ -142,7 +144,7 @@ def find_config(batch_dir):
     return js[0]
 
 
-def read_batch(batch_dir, classes, test_set):
+def read_batch(batch_dir, classes, test_set, img_root):
     """Rows of the new batch: list of (image_id, class_idx). Labels come from the CSV."""
     files = sorted(batch_dir.glob("*.csv"))
     if not files:
@@ -158,7 +160,7 @@ def read_batch(batch_dir, classes, test_set):
                 lab = (row.get("label") or "").strip()
                 lab = lab if lab in c2i else lab.lower().replace(" ", "_")
                 # never train on test images; skip unknown labels
-                if not iid or lab not in c2i or iid in test_set:
+                if not iid or lab not in c2i or iid in test_set or not (img_root / f"{iid}.jpg").exists():
                     skipped += 1
                     continue
                 items.append((iid, c2i[lab]))
@@ -185,43 +187,108 @@ class Food(Dataset):
             return self.tf(im.convert("RGB")), y
 
 
-def _cache_one(job):
-    src, dst = job
-    if os.path.exists(dst):
-        return
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with Image.open(src) as im:
-        im = T.Resize(SHORT)(im.convert("RGB"))     # exactly the first step of the eval transform
-        im.save(dst + ".tmp", format="JPEG", quality=95)
-    os.replace(dst + ".tmp", dst)
+class RamSource:
+    """Every image we need, decoded ONCE: short side 256 -> centre crop 224 (exactly the evaluation
+    transform) as one uint8 tensor [N,3,224,224] in RAM (~150 KB/image, ~14 GB for train+test).
+    Kaggle's 4 slow CPU cores decode only ~130 img/s; with the images in RAM every later epoch is
+    limited by the GPUs instead (random crop + flip are done on the GPU, see gpu_rrc_flip)."""
+
+    def __init__(self, ids, src_dir):
+        ids = sorted(set(ids))
+        self.index = {i: k for k, i in enumerate(ids)}
+        self.data = torch.empty((len(ids), 3, IMG, IMG), dtype=torch.uint8)
+        kw = dict(batch_size=128, shuffle=False, num_workers=NUM_WORKERS)
+        if NUM_WORKERS:
+            kw["prefetch_factor"] = 2
+        log(f"loading {len(ids)} images into RAM ({self.data.numel() / 2**30:.1f} GB) "
+            f"with {NUM_WORKERS} workers ...")
+        t0, pos, last = time.time(), 0, 0
+        for x, _ in DataLoader(Food([(i, 0) for i in ids], src_dir, train=False), **kw):
+            self.data[pos:pos + len(x)] = x
+            pos += len(x)
+            if pos - last >= 10000:
+                last = pos
+                log(f"  loaded {pos}/{len(ids)}  ({pos / (time.time() - t0):.0f} img/s)")
+        log(f"image store ready: {len(ids)} images in {time.time() - t0:.0f}s")
 
 
-def make_img_dir(ids, food):
-    """Local resized cache if it can be built, otherwise the original images."""
+class RamBatches:
+    """Batches drawn from a RamSource by a background thread; augmentation happens on the GPU."""
+    gpu_aug = True
+
+    def __init__(self, src, items, bs, train):
+        self.src, self.bs, self.train = src, bs, train
+        self.rows = torch.tensor([src.index[i] for i, _ in items])
+        self.y = torch.tensor([y for _, y in items])
+
+    def __len__(self):
+        n = len(self.rows)
+        return n // self.bs if self.train else math.ceil(n / self.bs)
+
+    def __iter__(self):
+        n, nb = len(self.rows), len(self)
+        order = torch.randperm(n) if self.train else torch.arange(n)
+        q, stop, pin = queue.Queue(maxsize=3), threading.Event(), torch.cuda.is_available()
+
+        def produce():
+            try:
+                for b in range(nb):
+                    if stop.is_set():
+                        return
+                    sel = order[b * self.bs:(b + 1) * self.bs]
+                    x = self.src.data[self.rows[sel]]
+                    q.put((x.pin_memory() if pin else x, self.y[sel]))
+                q.put(None)
+            except BaseException as e:            # hand the error to the training loop
+                q.put(e)
+
+        threading.Thread(target=produce, daemon=True).start()
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            stop.set()
+            try:
+                while True:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+
+
+def gpu_rrc_flip(x, res, scale=(0.35, 1.0), ratio=(3 / 4, 4 / 3)):
+    """Per-sample RandomResizedCrop + horizontal flip on the GPU. x: float [B,3,H,W] -> [B,3,res,res]."""
+    B, dev = x.size(0), x.device
+    area = torch.empty(B, device=dev).uniform_(*scale)
+    r = torch.exp(torch.empty(B, device=dev).uniform_(math.log(ratio[0]), math.log(ratio[1])))
+    w = torch.sqrt(area * r).clamp(max=1.0)          # crop size as a fraction of the full image
+    h = torch.sqrt(area / r).clamp(max=1.0)
+    cx = (torch.rand(B, device=dev) * 2 - 1) * (1 - w)  # crop centre, normalised coordinates
+    cy = (torch.rand(B, device=dev) * 2 - 1) * (1 - h)
+    flip = (torch.rand(B, device=dev) < 0.5).float() * 2 - 1
+    theta = torch.zeros(B, 2, 3, device=dev)
+    theta[:, 0, 0], theta[:, 0, 2] = w * flip, cx
+    theta[:, 1, 1], theta[:, 1, 2] = h, cy
+    grid = F.affine_grid(theta, (B, 3, res, res), align_corners=False)
+    return F.grid_sample(x, grid, mode="bilinear", padding_mode="reflection", align_corners=False)
+
+
+def make_source(ids, food):
+    """In-RAM store if it can be built, otherwise the original images (slow DataLoader path)."""
     try:
-        return build_cache(ids, food / "images")
-    except Exception as e:                        # never let the cache kill a long run
-        log(f"WARNING: cache failed ({e!r}); falling back to the original images (slower)")
+        return RamSource(ids, food / "images")
+    except Exception as e:
+        log(f"WARNING: could not build the in-RAM image store ({e!r}); using the slower DataLoader")
         return food / "images"
 
 
-def build_cache(ids, src_dir):
-    """One-time pass: copy the images we need to local disk with the short side resized to 256.
-    The big 512px originals are slow to decode on Kaggle's few CPU cores (~100 img/s); the
-    256px copies make every later epoch cheap, so the 2 GPUs stay busy."""
-    import multiprocessing as mp
-    jobs = [(str(Path(src_dir) / f"{i}.jpg"), str(CACHE / f"{i}.jpg")) for i in sorted(set(ids))]
-    t0, n = time.time(), len(jobs)
-    log(f"caching {n} images to {CACHE} with {max(1, usable_cpus())} processes")
-    with mp.Pool(max(1, usable_cpus())) as pool:
-        for k, _ in enumerate(pool.imap_unordered(_cache_one, jobs, chunksize=64), 1):
-            if k % 10000 == 0:
-                log(f"  cached {k}/{n}  ({k / (time.time() - t0):.0f} img/s)")
-    log(f"cache ready: {n} images in {time.time() - t0:.0f}s")
-    return CACHE
-
-
 def loader(items, root, train, bs):
+    if isinstance(root, RamSource):
+        return RamBatches(root, items, bs, train)
     kw = dict(num_workers=NUM_WORKERS, pin_memory=torch.cuda.is_available())
     if NUM_WORKERS:
         kw.update(persistent_workers=train, prefetch_factor=4)
@@ -243,8 +310,10 @@ def to_device(model, ngpu):
     return model, dev
 
 
-def prep(x, dev):
+def prep(x, dev, aug_res=None):
     x = x.to(dev, non_blocking=True).float()
+    if aug_res:
+        x = gpu_rrc_flip(x, aug_res)
     x = (x - MEAN.to(dev)) / STD.to(dev)
     return x.contiguous(memory_format=torch.channels_last)
 
@@ -266,7 +335,8 @@ def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quic
     body = [p for p in m.parameters() if id(p) not in ids]
     opt = torch.optim.SGD([{"params": body, "lr": lr}, {"params": head, "lr": lr * 5}],
                           momentum=0.9, nesterov=True, weight_decay=WD)
-    state = {"epochs": epochs}
+    ram = getattr(dl, "gpu_aug", False)
+    state = {"epochs": epochs, "res": IMG}
     warm = max(1, int(warm_frac * len(dl)))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warm if s < warm
@@ -283,7 +353,7 @@ def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quic
         model.train()
         t0, run_loss, correct, seen = time.time(), 0.0, 0, 0
         for it, (x, y) in enumerate(dl, 1):
-            x, y = prep(x, dev), y.to(dev, non_blocking=True)
+            x, y = prep(x, dev, state["res"] if ram else None), y.to(dev, non_blocking=True)
             with torch.autocast(device_type=dev.type, dtype=torch.float16, enabled=amp):
                 out = model(x)
                 loss = crit(out, y)
@@ -302,6 +372,12 @@ def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quic
             f"train_loss {run_loss/seen:.3f}  train_acc {correct/seen:.3f}")
         if ep == 1 and budget_s:
             fit = int(budget_s // times[0])
+            if fit < min_epochs and ram:
+                # even the minimum epoch count would not fit: train at a lower resolution (cost ~ res^2).
+                # Evaluation stays at 224, which works well (train-test resolution effect).
+                res = int(IMG * math.sqrt(budget_s / min_epochs / times[0]) / 16) * 16
+                state["res"] = max(MIN_RES, min(IMG, res))
+                log(f"[{tag}] {min_epochs} epochs at {IMG}px would not fit -> training at {state['res']}px from now on")
             new = max(min_epochs, min(epochs, fit))
             if new != epochs:
                 log(f"[{tag}] epoch 1 took {times[0]:.0f}s -> using {new} epochs (instead of {epochs}) "
@@ -384,14 +460,26 @@ def main():
         if ngpu != 2 and not SMOKE:
             raise SystemExit(f"first run must use 2 GPUs (T4 x2) but {ngpu} visible; "
                              "push the kernel with --accelerator NvidiaTeslaT4")
-        img_dir = make_img_dir([i for i, _ in train + test], food)
-        model, dev = to_device(build_model(len(classes), pretrained=not SMOKE), ngpu)
+        source = make_source([i for i, _ in train + test], food)
         quick = rng.sample(test, min(2000, len(test)))
+
+        def fit_first(src):
+            model, dev = to_device(build_model(len(classes), pretrained=not SMOKE), ngpu)
+            times = train_epochs(model, dev, train, src, EPOCHS_FIRST, LR_FIRST, ngpu, 0.5,
+                                 "train", quick_eval=quick, qe_every=5,
+                                 budget_s=None if SMOKE else BUDGET_MIN_FIRST * 60)
+            return model, dev, times, evaluate(model, dev, test, src, ngpu)
+
         t0 = time.time()
-        times = train_epochs(model, dev, train, img_dir, EPOCHS_FIRST, LR_FIRST, ngpu, 0.5,
-                             "train", quick_eval=quick, qe_every=5,
-                             budget_s=None if SMOKE else BUDGET_MIN_FIRST * 60)
-        acc = evaluate(model, dev, test, img_dir, ngpu)
+        try:
+            model, dev, times, acc = fit_first(source)
+        except Exception as e:
+            if not isinstance(source, RamSource):
+                raise
+            log(f"WARNING: training from RAM failed ({e!r}); restarting with the DataLoader pipeline")
+            source = food / "images"
+            torch.cuda.empty_cache()
+            model, dev, times, acc = fit_first(source)
         minutes = (time.time() - t0) / 60
         metrics.update(accuracy=round(acc, 4), model_version="build-0", trained_on_batch="none",
                        gpus=ngpu, train_minutes=round(minutes, 1), epochs=len(times),
@@ -403,18 +491,30 @@ def main():
         if (ckpt_dir / "metrics.json").exists():
             prev = json.loads((ckpt_dir / "metrics.json").read_text())
         test_set = set(test_ids)
-        rows, batch_name, md5, skipped = read_batch(batch_dir, classes, test_set)
+        rows, batch_name, md5, skipped = read_batch(batch_dir, classes, test_set, food / "images")
         replay = rng.sample(train, min(REPLAY_N, len(train)))
         log(f"batch '{batch_name}': {len(rows)} usable rows ({skipped} skipped), "
             f"+ {len(replay)} random train.txt images")
         items = rows + replay
-        img_dir = make_img_dir([i for i, _ in items + test], food)
-        model = build_model(len(classes), pretrained=False)
-        model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location="cpu", weights_only=True))
-        model, dev = to_device(model, ngpu)
+        source = make_source([i for i, _ in items + test], food)
+
+        def fit_retrain(src):
+            model = build_model(len(classes), pretrained=False)
+            model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location="cpu", weights_only=True))
+            model, dev = to_device(model, ngpu)
+            times = train_epochs(model, dev, items, src, EPOCHS_RETRAIN, LR_RETRAIN, ngpu, 0.2, "retrain")
+            return model, dev, times, evaluate(model, dev, test, src, ngpu)
+
         t0 = time.time()
-        times = train_epochs(model, dev, items, img_dir, EPOCHS_RETRAIN, LR_RETRAIN, ngpu, 0.2, "retrain")
-        acc = evaluate(model, dev, test, img_dir, ngpu)
+        try:
+            model, dev, times, acc = fit_retrain(source)
+        except Exception as e:
+            if not isinstance(source, RamSource):
+                raise
+            log(f"WARNING: training from RAM failed ({e!r}); restarting with the DataLoader pipeline")
+            source = food / "images"
+            torch.cuda.empty_cache()
+            model, dev, times, acc = fit_retrain(source)
         minutes = (time.time() - t0) / 60
         metrics.update(accuracy=round(acc, 4), model_version="retrain", trained_on_batch=batch_name,
                        # gpus / train_minutes always describe the FIRST full training run
@@ -432,7 +532,10 @@ def main():
     if ckpt_dir is None and RUN_BENCH:
         del model
         torch.cuda.empty_cache()
-        run_benchmark(train, img_dir, len(classes), ngpu)
+        try:
+            run_benchmark(train, source, len(classes), ngpu)
+        except Exception as e:
+            log(f"WARNING: benchmark failed ({e!r}); the trained model is unaffected")
     log("done")
 
 
