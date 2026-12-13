@@ -1,0 +1,90 @@
+Started by GitHub push by abdullahcmd
+Running as SYSTEM
+Building in workspace /var/lib/jenkins/workspace/food101-pipeline
+The recommended git tool is: NONE
+No credentials specified
+Fetching changes from the remote Git repository
+Fetching upstream changes from https://github.com/abdullahcmd/pdc-a2-fa23-bcs-052.git
+Checking out Revision d1d7ceba630a6b445e325f56c7835518881472a2 (refs/remotes/origin/main)
+Commit message: "Add test batch"
+[food101-pipeline] $ /bin/bash /tmp/jenkins13462864368873203480.sh
+=== [1/5] looking for a batch file in the latest commit
+batch file: data/batch_test.csv  (1000 rows)  header: image_id,label
+=== [2/5] uploading the batch as a new version of ****/food101-batches
+Starting upload for file split.py
+Upload successful: split.py (1KB)
+Starting upload for file batch_test.csv
+Upload successful: batch_test.csv (31KB)
+Starting upload for file FA23-BCS-052.json
+Upload successful: FA23-BCS-052.json (271B)
+Dataset version is being created. Please check progress at https://www.kaggle.com/datasets/****/food101-batches
+  dataset ****/food101-batches status: ready
+=== [3/5] starting retraining on Kaggle: ****/food101-train
+Kernel version 7 successfully pushed.  Please check progress at https://www.kaggle.com/code/****/food101-train
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.RUNNING"
+  ****/food101-train has status "KernelWorkerStatus.COMPLETE"
+=== [4/5] downloading model.pt and metrics.json
+Downloading metrics.json to out
+Output file downloaded to out/metrics.json
+Downloading model.pt to out
+Output file downloaded to out/model.pt
+Downloading test.txt to out
+Output file downloaded to out/test.txt
+Downloading train.txt to out
+Output file downloaded to out/train.txt
+Kernel log downloaded to out/food101-train.log
+total 94668
+drwxr-xr-x  2 jenkins jenkins     4096 Dec 13 00:46 .
+drwxr-xr-x 11 jenkins jenkins     4096 Dec 13 00:46 ..
+-rw-r--r--  1 jenkins jenkins     4436 Dec 13 00:46 food101-train.log
+-rw-r--r--  1 jenkins jenkins     2230 Dec 13 00:46 metrics.json
+-rw-r--r--  1 jenkins jenkins 95150259 Dec 13 00:46 model.pt
+-rw-r--r--  1 jenkins jenkins   391615 Dec 13 00:46 test.txt
+-rw-r--r--  1 jenkins jenkins  1370769 Dec 13 00:46 train.txt
+  (kaggle log) [00:25:14] GPU count: 2
+=== [5/5] gate: new model vs. the model that is running
+running app accuracy : 0.8347   (0 if the app is down)
+retrained accuracy   : 0.833
+retrained model is not better than the running one, nothing is changed
+model rejected
+Finished: SUCCESS
