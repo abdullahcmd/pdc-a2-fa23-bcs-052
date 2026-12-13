@@ -27,7 +27,7 @@ KERNEL="$KAGGLE_USERNAME/food101-train"          # the kernel pushed from kaggle
 APP_PORT=8000                                    # host port of the web app
 APP_URL="${APP_URL:-http://127.0.0.1:$APP_PORT}" # where Jenkins asks the running app for /accuracy
 CONTAINER=food101
-KERNEL_TIMEOUT_MIN=40
+KERNEL_TIMEOUT_MIN=780                           # wait for Kaggle up to 13 h (queued or running); only a Kaggle error fails
 
 # ---- helpers ----------------------------------------------------------------
 VENV="$HOME/kaggle-venv"
@@ -79,24 +79,30 @@ wait_dataset_ready "$BATCH_DS"
 echo "=== [3/5] starting retraining on Kaggle: $KERNEL"
 kaggle kernels push -p kaggle --accelerator NvidiaTeslaT4
 sleep 45                                          # let Kaggle register the new run before polling
-deadline=$((SECONDS + KERNEL_TIMEOUT_MIN * 60)); misses=0
-while :; do
-  raw=$(kaggle kernels status "$KERNEL" 2>&1 || true); echo "  $raw"
+deadline=$((SECONDS + KERNEL_TIMEOUT_MIN * 60)); misses=0; polls=0; last=""
+while :; do                                       # queued/running -> keep waiting; only a Kaggle error fails the build
+  raw=$(kaggle kernels status "$KERNEL" 2>&1 || true)
   st=$(echo "$raw" | sed -n 's/.*has status "\(.*\)".*/\1/p' | tr 'A-Z' 'a-z')
+  polls=$((polls + 1))
+  if [ "$st" != "$last" ] || [ $((polls % 20)) -eq 0 ]; then echo "  [$(date +%H:%M:%S)] $raw"; fi   # log changes + every ~10 min
   case "$st" in
     *complete*) break ;;
     *error*|*cancel*) echo "Kaggle run failed ($st)"; exit 1 ;;
-    "") misses=$((misses + 1)); [ "$misses" -ge 8 ] && { echo "cannot read kernel status"; exit 1; } ;;
+    "") misses=$((misses + 1))                    # Kaggle API hiccup: tolerate up to ~1 hour of them in a row
+        [ "$misses" -ge 120 ] && { echo "cannot read kernel status for an hour"; exit 1; } ;;
+    *) misses=0 ;;
   esac
+  last="$st"
   if [ "$SECONDS" -ge "$deadline" ]; then echo "Kaggle run exceeded ${KERNEL_TIMEOUT_MIN} minutes"; exit 1; fi
   sleep 30
 done
 
 echo "=== [4/5] downloading model.pt and metrics.json"
 rm -rf out && mkdir out
-kaggle kernels output "$KERNEL" -p out
+for try in 1 2 3 4 5; do kaggle kernels output "$KERNEL" -p out && break || { echo "  download failed (try $try), retrying"; sleep 20; }; done
 ls -la out
 grep -h "GPU count" out/*.log 2>/dev/null | head -n 3 || true     # proof that the run used T4 x2
+grep -hE "epoch [0-9]+/[0-9]+ done|RESULT|train_minutes|using [0-9]+ epochs" out/*.log 2>/dev/null | cut -c1-200 | tail -n 12 || true   # per-epoch times for the report
 [ -s out/model.pt ] && [ -s out/metrics.json ] || { echo "kernel output is missing model.pt/metrics.json"; exit 1; }
 # guard against picking up the output of an older run
 [ "$(jget out/metrics.json batch_md5 2>/dev/null || echo none)" = "$(md5sum "$BATCH_FILE" | cut -d' ' -f1)" ] \
