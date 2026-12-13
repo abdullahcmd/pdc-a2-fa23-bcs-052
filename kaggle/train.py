@@ -62,6 +62,7 @@ PER_GPU_BS = 96
 LR_FIRST, LR_RETRAIN = 0.012, 0.002             # backbone LR (head gets x5)
 WD = 1e-4
 MIN_RES = 128                                   # lowest training resolution the time budget may use
+RETRAIN_RES = 176                               # retrain at the resolution the first run ended at
 
 
 def usable_cpus():
@@ -302,10 +303,31 @@ def build_model(n_classes, pretrained):
     return m
 
 
+_AMP_PATCHED = False
+
+
+def enable_amp_in_replicas():
+    """nn.DataParallel runs each replica's forward in its own thread, and autocast is thread-local:
+    an autocast block in the main loop does NOT reach the replicas, which then run in slow fp32
+    (measured: 2 GPUs were 2x SLOWER than 1). Making the model's forward enable autocast itself fixes it."""
+    global _AMP_PATCHED
+    if _AMP_PATCHED or not torch.cuda.is_available():
+        return
+    orig = torchvision.models.ResNet.forward
+
+    def forward(self, x):
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            return orig(self, x)
+
+    torchvision.models.ResNet.forward = forward
+    _AMP_PATCHED = True
+
+
 def to_device(model, ngpu):
     dev = torch.device("cuda" if ngpu else "cpu")
     model = model.to(dev).to(memory_format=torch.channels_last)
     if ngpu > 1:
+        enable_amp_in_replicas()
         model = nn.DataParallel(model, device_ids=list(range(ngpu)))
     return model, dev
 
@@ -323,7 +345,7 @@ def inner(model):
 
 
 def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quick_eval=None, qe_every=0,
-                 budget_s=None, min_epochs=15):
+                 budget_s=None, min_epochs=15, start_res=None):
     """Train up to `epochs` epochs; returns list of per-epoch wall seconds.
     With budget_s, the epoch count is re-chosen after epoch 1 (between min_epochs and epochs) so that
     the whole loop fits in the time budget; the LR schedule follows the final count."""
@@ -336,7 +358,7 @@ def train_epochs(model, dev, items, root, epochs, lr, ngpu, warm_frac, tag, quic
     opt = torch.optim.SGD([{"params": body, "lr": lr}, {"params": head, "lr": lr * 5}],
                           momentum=0.9, nesterov=True, weight_decay=WD)
     ram = getattr(dl, "gpu_aug", False)
-    state = {"epochs": epochs, "res": IMG}
+    state = {"epochs": epochs, "res": start_res or IMG}
     warm = max(1, int(warm_frac * len(dl)))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warm if s < warm
@@ -502,7 +524,8 @@ def main():
             model = build_model(len(classes), pretrained=False)
             model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location="cpu", weights_only=True))
             model, dev = to_device(model, ngpu)
-            times = train_epochs(model, dev, items, src, EPOCHS_RETRAIN, LR_RETRAIN, ngpu, 0.2, "retrain")
+            times = train_epochs(model, dev, items, src, EPOCHS_RETRAIN, LR_RETRAIN, ngpu, 0.2, "retrain",
+                                 start_res=RETRAIN_RES)
             return model, dev, times, evaluate(model, dev, test, src, ngpu)
 
         t0 = time.time()
